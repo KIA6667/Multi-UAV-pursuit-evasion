@@ -46,22 +46,28 @@ import math
 
 # *********check whether the capture is blocked***************
 def is_perpendicular_line_intersecting_segment(a, b, c):
-    # a: drones, b: target, c: cylinders
+    # a: drones, b: targets, c: cylinders
     
-    # the direction of ab
-    dx = b[:, :, 0] - a[:, :, 0]  # [batch, num_drones]
-    dy = b[:, :, 1] - a[:, :, 1]  # [batch, num_drones]
+    batch, num_agents, _ = a.shape
+    _, num_targets, _ = b.shape
+    _, num_cylinders, _ = c.shape
     
-    # c to ab, cd is perpendicular to ab
-    num = (c[:, :, 0].unsqueeze(1) - a[:, :, 0].unsqueeze(2)) * dx.unsqueeze(2) + \
-          (c[:, :, 1].unsqueeze(1) - a[:, :, 1].unsqueeze(2)) * dy.unsqueeze(2)  # [batch, num_drones, num_cylinders]
+    dx = b.unsqueeze(1) - a.unsqueeze(2)  # [batch, num_drones, num_targets, 3]
+    dx = dx[..., 0]  # [batch, num_drones, num_targets]
+    dy = b.unsqueeze(1) - a.unsqueeze(2)
+    dy = dy[..., 1]  # [batch, num_drones, num_targets]
     
-    denom = dx.unsqueeze(2)**2 + dy.unsqueeze(2)**2  # [batch, num_drones, 1]
+    c_expanded = c.unsqueeze(1).unsqueeze(2)  # [batch, 1, 1, num_cylinders, 3]
+    a_expanded = a.unsqueeze(2).unsqueeze(3)  # [batch, num_drones, 1, 1, 3]
     
-    t = num / (denom + 1e-5)  # [batch, num_drones, num_cylinders]
+    num = (c_expanded[..., 0] - a_expanded[..., 0]) * dx.unsqueeze(-1) + \
+          (c_expanded[..., 1] - a_expanded[..., 1]) * dy.unsqueeze(-1)
     
-    # check d in or not in ab
-    is_on_segment = (t >= 0) & (t <= 1)  # [batch, num_drones, num_cylinders]
+    denom = dx.unsqueeze(-1)**2 + dy.unsqueeze(-1)**2
+    
+    t = num / (denom + 1e-5)
+    
+    is_on_segment = (t >= 0) & (t <= 1)
     
     return is_on_segment
 
@@ -73,31 +79,25 @@ def is_line_blocked_by_cylinder(drone_pos, target_pos, cylinder_pos, cylinder_si
         # 3. dummy_prey_policy: if not blocked, the target gets force from the drone
     '''
     # drone_pos: [num_envs, num_agents, 3]
-    # target_pos: [num_envs, 1, 3]
+    # target_pos: [num_envs, num_prey, 3]
     # cylinder_pos: [num_envs, num_cylinders, 3]
-    # consider the x-y plane, the distance of c to the line ab
-    # d = abs((x2 - x1)(y3 - y1) - (y2 - y1)(x3 - x1)) / sqrt((x2 - x1)**2 + (y2 - y1)**2)
     
     batch, num_agents, _ = drone_pos.shape
+    _, num_prey, _ = target_pos.shape
     _, num_cylinders, _ = cylinder_pos.shape
     
-    diff = drone_pos - target_pos
-    diff2 = cylinder_pos - target_pos
-    # numerator: [num_envs, num_agents, num_cylinders]
-    numerator = torch.abs(torch.matmul(diff[..., 0].unsqueeze(-1), diff2[..., 1].unsqueeze(1)) - torch.matmul(diff[..., 1].unsqueeze(-1), diff2[..., 0].unsqueeze(1)))
-    # denominator: [num_envs, num_agents, 1]
+    diff = drone_pos.unsqueeze(2) - target_pos.unsqueeze(1)
+    diff2 = cylinder_pos.unsqueeze(1).unsqueeze(2) - target_pos.unsqueeze(1).unsqueeze(3)
+    
+    numerator = torch.abs(diff[..., 0].unsqueeze(-1) * diff2[..., 1] - diff[..., 1].unsqueeze(-1) * diff2[..., 0])
     denominator = torch.sqrt(diff[..., 0].unsqueeze(-1) ** 2 + diff[..., 1].unsqueeze(-1) ** 2)
     dist_to_line = numerator / (denominator + 1e-5)
 
-    # which cylinder blocks the line between the ith drone and the target
-    # blocked: [num_envs, num_agents, num_cylinders]
     blocked = dist_to_line <= cylinder_size
     
-    # whether the cylinder between the drone and the target
     flag = is_perpendicular_line_intersecting_segment(drone_pos, target_pos, cylinder_pos)
     
-    # cylinders on the ground
-    on_ground = (cylinder_pos[..., -1] > 0.0).unsqueeze(1).expand(-1, num_agents, num_cylinders)
+    on_ground = (cylinder_pos[..., -1] > 0.0).unsqueeze(1).unsqueeze(2).expand(-1, num_agents, num_prey, num_cylinders)
     
     blocked = blocked * flag * on_ground
 
@@ -270,8 +270,9 @@ class HideAndSeek(IsaacEnv):
         self.smoothness_coef = self.cfg.task.smoothness_coef
         self.use_eval = self.cfg.task.use_eval
         self.use_partial_obs = self.cfg.task.use_partial_obs
-        self.capture = torch.zeros(self.num_envs, 3, device=self.device)
-        self.min_dist = torch.ones(self.num_envs, 1, device=self.device) * float(torch.inf) # for teacher evaluation
+        self.num_prey = self.cfg.task.num_prey
+        self.capture = torch.zeros(self.num_envs, self.num_prey, device=self.device)
+        self.min_dist = torch.ones(self.num_envs, self.num_prey, device=self.device) * float(torch.inf) # for teacher evaluation
         
         self.central_env_pos = Float3(
             *self.envs_positions[self.central_env_idx].tolist()
@@ -338,39 +339,37 @@ class HideAndSeek(IsaacEnv):
 
         if self.use_TP_net:
             observation_spec = CompositeSpec({
-                "state_self": UnboundedContinuousTensorSpec((1, 3 + 3 * self.future_predcition_step + self.time_encoding_dim + 13)),
+                "state_self": UnboundedContinuousTensorSpec((1, 3 * self.num_prey + 3 * self.num_prey * self.future_predcition_step + self.time_encoding_dim + 13)),
                 "state_others": UnboundedContinuousTensorSpec((self.drone.n-1, 3)), # pos
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
             state_spec = CompositeSpec({
-                "state_drones": UnboundedContinuousTensorSpec((self.drone.n, 3 + 3 * self.future_predcition_step + self.time_encoding_dim + 13)),
+                "state_drones": UnboundedContinuousTensorSpec((self.drone.n, 3 * self.num_prey + 3 * self.num_prey * self.future_predcition_step + self.time_encoding_dim + 13)),
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
         else:
             observation_spec = CompositeSpec({
-                "state_self": UnboundedContinuousTensorSpec((1, 3 + self.time_encoding_dim + 13)),
+                "state_self": UnboundedContinuousTensorSpec((1, 3 * self.num_prey + self.time_encoding_dim + 13)),
                 "state_others": UnboundedContinuousTensorSpec((self.drone.n-1, 3)), # pos
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
             state_spec = CompositeSpec({
-                "state_drones": UnboundedContinuousTensorSpec((self.drone.n, 3 + self.time_encoding_dim + 13)),
+                "state_drones": UnboundedContinuousTensorSpec((self.drone.n, 3 * self.num_prey + self.time_encoding_dim + 13)),
                 "cylinders": UnboundedContinuousTensorSpec((self.obs_max_cylinder, 5)), # pos + radius + height
             }).to(self.device)
         
         # TP network
         if self.use_obstacles:
             TP_spec = CompositeSpec({
-                "TP_input": UnboundedContinuousTensorSpec((self.history_step, 1 + 3 + 3 + self.num_agents * 3 + self.num_cylinders * 3)),
-                # "TP_output": UnboundedContinuousTensorSpec((self.future_predcition_step, 3)),
-                "TP_groundtruth": UnboundedContinuousTensorSpec((1, 3)),
-                "TP_done": UnboundedContinuousTensorSpec((1, 3)),
+                "TP_input": UnboundedContinuousTensorSpec((self.history_step, 1 + 3 * self.num_prey + 3 * self.num_prey + self.num_agents * 3 + self.num_cylinders * 3)),
+                "TP_groundtruth": UnboundedContinuousTensorSpec((1, 3 * self.num_prey)),
+                "TP_done": UnboundedContinuousTensorSpec((1, 1)),
             }).to(self.device)
         else:
             TP_spec = CompositeSpec({
-                "TP_input": UnboundedContinuousTensorSpec((self.history_step, 1 + 3 + 3 + self.num_agents * 3)),
-                # "TP_output": UnboundedContinuousTensorSpec((self.future_predcition_step, 3)),
-                "TP_groundtruth": UnboundedContinuousTensorSpec((1, 3)),
-                "TP_done": UnboundedContinuousTensorSpec((1, 3)),
+                "TP_input": UnboundedContinuousTensorSpec((self.history_step, 1 + 3 * self.num_prey + 3 * self.num_prey + self.num_agents * 3)),
+                "TP_groundtruth": UnboundedContinuousTensorSpec((1, 3 * self.num_prey)),
+                "TP_done": UnboundedContinuousTensorSpec((1, 1)),
             }).to(self.device)
         self.observation_spec = CompositeSpec({
             "agents": CompositeSpec({
@@ -778,9 +777,8 @@ class HideAndSeek(IsaacEnv):
         target_vel = self.target.get_velocities()
         forces_target = self._get_dummy_policy_prey()
         
-        # fixed velocity
-        target_vel[...,:3] = self.v_prey * forces_target / (torch.norm(forces_target, dim=1).unsqueeze(1) + 1e-5)
-        # target_vel[...,:3] = self.v_prey * forces_target / (torch.norm(forces_target, dim=-1).unsqueeze(1) + 1e-5)
+        # fixed velocity for multiple targets
+        target_vel[...,:3] = self.v_prey * forces_target / (torch.norm(forces_target, dim=-1).unsqueeze(-1) + 1e-5)
         
         self.target.set_velocities(target_vel.type(torch.float32), self.env_ids)
      
@@ -829,6 +827,9 @@ class HideAndSeek(IsaacEnv):
         self.drone_rpos = vmap(cpos)(drone_pos, drone_pos)
         self.drone_rpos = vmap(off_diag)(self.drone_rpos)
         
+        target_pos, _ = self.get_env_poses(self.target.get_world_poses())
+        self._compute_task_assignment(drone_pos, target_pos)
+        
         obs = TensorDict({}, [self.num_envs, self.drone.n])
 
         # cylinders
@@ -857,18 +858,22 @@ class HideAndSeek(IsaacEnv):
         obs["cylinders"] = self.k_nearest_cylinders_masked
 
         # state_self
-        target_pos, _ = self.get_env_poses(self.target.get_world_poses())
         target_vel = self.target.get_velocities()
-        target_rpos = vmap(cpos)(drone_pos, target_pos) # [num_envs, num_agents, 1, 3]
-        # self.blocked use in the _compute_reward_and_done
-        # _get_dummy_policy_prey: recompute the blocked
+        # [num_envs, num_agents, num_prey, 3]
+        target_rpos = torch.zeros(self.num_envs, self.num_agents, self.num_prey, 3, device=self.device)
+        for i in range(self.num_prey):
+            target_rpos[:, :, i, :] = vmap(cpos)(drone_pos, target_pos[:, i:i+1, :])
+        
+        # self.blocked: [num_envs, num_agents, num_prey]
         self.blocked = is_line_blocked_by_cylinder(drone_pos, target_pos, cylinders_pos, self.cylinder_size)
         in_detection_range = (torch.norm(target_rpos, dim=-1) < self.drone_detect_radius)
-        # detect: [num_envs, num_agents, 1]
-        detect = in_detection_range * (~ self.blocked.unsqueeze(-1))
-        # broadcast the detect info to all drones
+        # detect: [num_envs, num_agents, num_prey]
+        detect = in_detection_range * (~ self.blocked)
+        # broadcast the detect info to all drones per prey
         self.broadcast_detect = torch.any(detect, dim=1)
-        target_rpos_mask = (~ self.broadcast_detect).unsqueeze(-1).unsqueeze(-1).expand_as(target_rpos) # [num_envs, num_agents, 1, 3]
+        
+        # Mask targets not detected
+        target_rpos_mask = (~ self.broadcast_detect).unsqueeze(1).unsqueeze(-1).expand_as(target_rpos)
         target_rpos_masked = target_rpos.clone()
         target_rpos_masked.masked_fill_(target_rpos_mask, self.mask_value)
         
@@ -882,15 +887,13 @@ class HideAndSeek(IsaacEnv):
         target_vel_masked.masked_fill_(target_mask, self.mask_value)
 
         if self.use_TP_net:
-            # expand drone_pos with mask_value, drone_pos: [num_envs, num_agents, 3]
             expanded_drone_pos = torch.concat([drone_pos, self.masked_drone_pos], dim=1)
-            # use the real target pos to supervise the TP network
             TP = TensorDict({}, [self.num_envs])
             if self.use_obstacles:
                 frame_state = torch.concat([
                     self.progress_buf.unsqueeze(-1),
                     target_pos_masked.reshape(self.num_envs, -1),
-                    target_vel_masked.squeeze(1),
+                    target_vel_masked.reshape(self.num_envs, -1),
                     expanded_drone_pos.reshape(self.num_envs, -1),
                     torch.concat([cylinders_pos[..., :2], \
                                   self.cylinder_size * torch.ones(self.num_envs, \
@@ -900,28 +903,28 @@ class HideAndSeek(IsaacEnv):
                 frame_state = torch.concat([
                     self.progress_buf.unsqueeze(-1),
                     target_pos_masked.reshape(self.num_envs, -1),
-                    target_vel_masked.squeeze(1),
+                    target_vel_masked.reshape(self.num_envs, -1),
                     expanded_drone_pos.reshape(self.num_envs, -1)
                 ], dim=-1)
             if len(self.history_data) < self.history_step:
-                # init history data
                 for i in range(self.history_step):
                     self.history_data.append(frame_state)
             else:
                 self.history_data.append(frame_state)
             TP['TP_input'] = torch.stack(list(self.history_data), dim=1).to(self.device)
-            # target_pos_predicted, x, y -> [-self.arena_size, self.arena_size]
-            # z -> [0, self.max_height]
-            self.target_pos_predicted = self.TP(TP['TP_input']).reshape(self.num_envs, self.future_predcition_step, -1) # [num_envs, 3 * future_step]
+            
+            self.target_pos_predicted = self.TP(TP['TP_input']).reshape(self.num_envs, self.future_predcition_step, -1)
             self.target_pos_predicted[..., :2] = self.target_pos_predicted[..., :2] * self.arena_size
             self.target_pos_predicted[..., 2] = (self.target_pos_predicted[..., 2] + 1.0) / 2.0 * self.max_height
-            self.stats["target_predicted_error"].add_(torch.norm(target_pos.squeeze(1) - self.target_pos_predicted[:, 0], dim=-1).unsqueeze(-1))
+            
+            # Compute prediction error for all prey
+            pred_error = torch.norm(target_pos.reshape(self.num_envs, -1) - self.target_pos_predicted[:, 0], dim=-1).unsqueeze(-1)
+            self.stats["target_predicted_error"].add_(pred_error)
             
             TP["TP_done"] = (self.progress_buf <= (self.max_episode_length - self.future_predcition_step)).unsqueeze(-1)
-            # TP_groundtruth: clip to (-1.0, 1.0)
-            TP["TP_groundtruth"] = target_pos.squeeze(1).clone()
-            TP["TP_groundtruth"][..., :2] = TP["TP_groundtruth"][..., :2] / self.arena_size
-            TP["TP_groundtruth"][..., 2] = TP["TP_groundtruth"][..., 2] / self.max_height * 2.0 - 1.0
+            TP["TP_groundtruth"] = target_pos.reshape(self.num_envs, -1).clone()
+            TP["TP_groundtruth"][..., :self.num_prey*2] = TP["TP_groundtruth"][..., :self.num_prey*2] / self.arena_size
+            TP["TP_groundtruth"][..., self.num_prey*2:] = TP["TP_groundtruth"][..., self.num_prey*2:] / self.max_height * 2.0 - 1.0
 
             target_rpos_predicted = (drone_pos.unsqueeze(2) - self.target_pos_predicted.unsqueeze(1)).view(self.num_envs, self.num_agents, -1)
 
@@ -957,7 +960,7 @@ class HideAndSeek(IsaacEnv):
                 self.drone_states[..., 13:19],
                 t.expand(-1, self.num_agents, self.time_encoding_dim),
                 ], dim=-1
-            )   # [num_envs, drone.n, drone_state_dim]
+            )
         else:
             state["state_drones"] = torch.cat(
                 [target_rpos.reshape(self.num_envs, self.num_agents, -1),
@@ -965,7 +968,7 @@ class HideAndSeek(IsaacEnv):
                 self.drone_states[..., 13:19],
                 t.expand(-1, self.num_agents, self.time_encoding_dim),
                 ], dim=-1
-            )   # [num_envs, drone.n, drone_state_dim]
+            )
         state["cylinders"] = self.k_nearest_cylinders_masked
 
         # # draw drone trajectory and detection range
@@ -1002,34 +1005,39 @@ class HideAndSeek(IsaacEnv):
         drone_pos, _ = self.get_env_poses(self.drone.get_world_poses())
         target_pos, _ = self.get_env_poses(self.target.get_world_poses())
         
-        # [num_envs, num_agents]
-        target_dist = torch.norm(target_pos - drone_pos, dim=-1)
+        # [num_envs, num_agents, num_prey]
+        target_dist = torch.norm(target_pos.unsqueeze(1) - drone_pos.unsqueeze(2), dim=-1)
 
-        # choice 2, individual distance reward
-        active_distance_reward = (target_dist > self.catch_radius).float()
-        judge_target_dist = target_dist
+        # Get distance to assigned target
+        assigned_dist = (target_dist * self.target_assignments.unsqueeze(1)).sum(dim=-1)
+        unassigned_penalty = ((1 - self.target_assignments).sum(dim=-1) > 0).float() * 0.5
         
-        distance_reward = - self.dist_reward_coef * judge_target_dist * active_distance_reward
+        # choice 2, individual distance reward
+        active_distance_reward = (assigned_dist > self.catch_radius).float()
+        judge_target_dist = assigned_dist
+        
+        distance_reward = - self.dist_reward_coef * judge_target_dist * active_distance_reward - unassigned_penalty
         self.stats['distance_reward'].add_(distance_reward.mean(-1).unsqueeze(-1))
         
         # detect
-        detect_reward = self.detect_reward_coef * self.broadcast_detect.expand(-1, self.num_agents)
-        # if detect, current_capture_step = progress_buf
-        # else, current_capture_step = max_episode_length
-        detect_flag = torch.any(self.broadcast_detect.expand(-1, self.num_agents), dim=1)
+        detect_reward = self.detect_reward_coef * self.broadcast_detect.any(dim=-1).unsqueeze(-1).expand(-1, self.num_agents)
+        detect_flag = torch.any(self.broadcast_detect, dim=(1, 2))
         self.stats['sum_detect_step'] += 1.0 * detect_flag.unsqueeze(1)
         self.stats['detect_reward'].add_(detect_reward.mean(-1).unsqueeze(-1))
         
         # capture
         self.capture = (target_dist < self.catch_radius)
-        masked_capture = self.capture * (~ self.blocked).float()
-        broadcast_capture = torch.any(masked_capture, dim=-1).unsqueeze(-1).expand_as(masked_capture) # cooperative reward
-        catch_reward = self.catch_reward_coef * broadcast_capture
-        # if capture, current_capture_step = progress_buf
-        # else, current_capture_step = max_episode_length
-        capture_flag = torch.any(catch_reward, dim=1)
-        self.stats["blocked"].add_(torch.all(self.blocked,dim=-1).unsqueeze(-1))
-        self.stats["success"] = torch.logical_or(capture_flag.unsqueeze(1), self.stats["success"]).float()
+        masked_capture = self.capture * (~ self.blocked)
+        assigned_capture = (masked_capture * self.target_assignments.unsqueeze(1)).sum(dim=-1)
+        broadcast_capture = torch.any(masked_capture, dim=-1).any(dim=-1).unsqueeze(-1).expand(-1, self.num_agents)
+        catch_reward = self.catch_reward_coef * broadcast_capture + self.catch_reward_coef * 0.5 * assigned_capture
+        
+        # Check if all targets are captured
+        all_captured = torch.all(torch.any(masked_capture, dim=1), dim=1)
+        self.stats["blocked"].add_(torch.all(self.blocked, dim=-1).any(dim=-1).unsqueeze(-1))
+        self.stats["success"] = torch.logical_or(all_captured.unsqueeze(1), self.stats["success"]).float()
+        
+        capture_flag = torch.any(catch_reward > 0, dim=1)
         current_capture_step = capture_flag.float() * self.progress_buf + (~capture_flag).float() * self.max_episode_length
         self.stats['first_capture_step'] = torch.min(self.stats['first_capture_step'], current_capture_step.unsqueeze(1))
         self.stats['catch_reward'].add_(catch_reward.mean(-1).unsqueeze(-1))
@@ -1146,33 +1154,35 @@ class HideAndSeek(IsaacEnv):
         target_pos, _ = self.get_env_poses(self.target.get_world_poses())
         cylinders_pos, _ = self.get_env_poses(self.cylinders.get_world_poses())
         
-        target_rpos = vmap(cpos)(drone_pos, target_pos)
-        target_cylinders_rpos = vmap(cpos)(target_pos, cylinders_pos)
+        # [num_envs, num_agents, num_prey, 3]
+        target_rpos = torch.zeros(self.num_envs, self.num_agents, self.num_prey, 3, device=self.device)
+        for i in range(self.num_prey):
+            target_rpos[:, :, i, :] = vmap(cpos)(drone_pos, target_pos[:, i:i+1, :])
         
-        force = torch.zeros(self.num_envs, 1, 3, device=self.device)
+        # [num_envs, num_prey, num_cylinders, 3]
+        target_cylinders_rpos = torch.zeros(self.num_envs, self.num_prey, self.num_cylinders, 3, device=self.device)
+        for i in range(self.num_prey):
+            target_cylinders_rpos[:, i, :, :] = vmap(cpos)(target_pos[:, i:i+1, :], cylinders_pos)
+        
+        force = torch.zeros(self.num_envs, self.num_prey, 3, device=self.device)
 
         # pursuers
-        dist_pos = torch.norm(target_rpos, dim=-1).squeeze(1).unsqueeze(-1)
+        dist_pos = torch.norm(target_rpos, dim=-1)
 
         blocked = is_line_blocked_by_cylinder(drone_pos, target_pos, cylinders_pos, self.cylinder_size)
-        detect_drone = (dist_pos < self.target_detect_radius).squeeze(-1)
-        # drone_pos_z_active = (drone_pos[..., 2] > 0.1).unsqueeze(-1)
-        # active_drone: if drone is in th detect range, get force from it
-        active_drone = detect_drone * (~blocked).unsqueeze(-1) # [num_envs, num_agents, 1]      
+        detect_drone = (dist_pos < self.target_detect_radius)
+        active_drone = detect_drone * (~blocked)
         
-        force_r_xy_direction = - target_rpos / (dist_pos + 1e-5)
-        force_p = force_r_xy_direction * (1 / (dist_pos + 1e-5)) * active_drone.unsqueeze(-1)
-        # force_p = -target_rpos.squeeze(1) * (1 / (dist_pos**2 + 1e-5)) * active_drone.unsqueeze(-1)
+        force_r_xy_direction = - target_rpos / (dist_pos.unsqueeze(-1) + 1e-5)
+        force_p = force_r_xy_direction * (1 / (dist_pos.unsqueeze(-1) + 1e-5)) * active_drone.unsqueeze(-1)
         force += torch.sum(force_p, dim=1)
 
         # arena
-        # 3D
         force_r = torch.zeros_like(force)
-        target_origin_dist = torch.norm(target_pos[..., :2],dim=-1)
+        target_origin_dist = torch.norm(target_pos[..., :2], dim=-1)
         force_r_xy_direction = - target_pos[..., :2] / (target_origin_dist.unsqueeze(-1) + 1e-5)
-        # out of arena
         out_of_arena = target_pos[..., 0]**2 + target_pos[..., 1]**2 > self.arena_size**2
-        self.stats['out_of_arena'] = torch.logical_or(self.stats['out_of_arena'].bool(), out_of_arena).float()
+        self.stats['out_of_arena'] = torch.logical_or(self.stats['out_of_arena'].bool(), out_of_arena.any(dim=1)).float()
 
         force_r[..., 0] = out_of_arena.float() * force_r_xy_direction[..., 0] * (1 / 1e-5) + \
             (~out_of_arena).float() * force_r_xy_direction[..., 0] * (1 / ((self.arena_size - target_origin_dist) + 1e-5))
@@ -1180,38 +1190,21 @@ class HideAndSeek(IsaacEnv):
             (~out_of_arena).float() * force_r_xy_direction[..., 1] * (1 / ((self.arena_size - target_origin_dist) + 1e-5))
         
         higher_than_z = (target_pos[..., 2] > self.max_height)
-        # up
         force_r[...,2] = higher_than_z.float() * (-1 / 1e-5) + \
             (~higher_than_z).float() * - (self.max_height - target_pos[..., 2]) / ((self.max_height - target_pos[..., 2])**2 + 1e-5)
         lower_than_ground = (target_pos[..., 2] < 0.0)
-        # down
         force_r[...,2] += (lower_than_ground.float() * (1 / 1e-5) + \
             (~lower_than_ground).float() * - (0.0 - target_pos[..., 2]) / ((0.0 - target_pos[..., 2])**2 + 1e-5))
         force += force_r
         
-        # # only get force from the nearest cylinder to the target
-        # target_cylinders_mdist = torch.norm(target_cylinders_rpos, dim=-1) - self.cylinder_size
-        # target_min_distance_idx = torch.argmin(target_cylinders_mdist, dim=-1)
-        # # inactive mask
-        # target_min_distance_mask = self.cylinders_mask.gather(1, target_min_distance_idx)
-        # target_min_distance_idx_expanded = target_min_distance_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, target_cylinders_rpos.shape[-1])
-        # nearest_cylinder_to_target = target_cylinders_rpos.gather(2, target_min_distance_idx_expanded)
-        # force_c = torch.zeros_like(force)
-        # dist_target_cylinder = torch.norm(nearest_cylinder_to_target[..., :2], dim=-1)
-        # detect_cylinder = (dist_target_cylinder < self.target_detect_radius)
-        # force_c[..., :2] = ~target_min_distance_mask.unsqueeze(-1) * detect_cylinder * nearest_cylinder_to_target[..., :2].squeeze(2) / (dist_target_cylinder**2 + 1e-5)
-        
         # get force from all cylinders
-        # inactive mask, self.cylinders_mask
         force_c = torch.zeros_like(force)
         dist_target_cylinder = torch.norm(target_cylinders_rpos[..., :2], dim=-1)
         dist_target_cylinder_boundary = dist_target_cylinder - self.cylinder_size
-        # detect cylinder
         detect_cylinder = (dist_target_cylinder < self.target_detect_radius)
         active_cylinders_force = (~self.cylinders_mask.unsqueeze(1).unsqueeze(-1) * detect_cylinder.unsqueeze(-1)).float()
         force_c_direction_xy = target_cylinders_rpos[..., :2] / (dist_target_cylinder + 1e-5).unsqueeze(-1)
         force_c[..., :2] = (active_cylinders_force * force_c_direction_xy * (1 / (dist_target_cylinder_boundary.unsqueeze(-1) + 1e-5))).sum(2)
-        # force_c[..., :2] = (~self.cylinders_mask.unsqueeze(1).unsqueeze(-1) * detect_cylinder.unsqueeze(-1) * target_cylinders_rpos[..., :2] / (dist_target_cylinder**2 + 1e-5).unsqueeze(-1)).sum(2)    
 
         force += force_c
 
